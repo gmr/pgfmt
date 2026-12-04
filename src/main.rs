@@ -1,6 +1,6 @@
 use std::fs;
-use std::io::{self, IsTerminal, Read};
-use std::path::PathBuf;
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -34,34 +34,53 @@ fn format_sql(sql: &str, style: Style) -> Result<String, String> {
     })
 }
 
-fn process(name: &str, sql: &str, path: Option<&PathBuf>, cli: &Cli) -> Result<bool, String> {
-    if sql.trim().is_empty() {
-        return Ok(true);
+/// Replace the file atomically: write a temporary file next to the target,
+/// then rename it over the target. A failed write leaves the original intact.
+/// The target is canonicalized so a symlink stays a symlink.
+fn write_inplace(path: &Path, contents: &str) -> io::Result<()> {
+    let target = fs::canonicalize(path)?;
+    let permissions = fs::metadata(&target)?.permissions();
+    let mut tmp_name = target.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".pgfmt-tmp.{}", std::process::id()));
+    let tmp = target.with_file_name(tmp_name);
+
+    // create_new refuses an existing file or symlink at the temporary path.
+    // On unix the file starts as 0600, so it is never more open than the
+    // original while it holds the new contents.
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&tmp)?;
+
+    let result = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.set_permissions(permissions))
+        .and_then(|()| fs::rename(&tmp, &target));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    let formatted = match format_sql(sql, cli.style) {
-        Ok(formatted) => formatted,
-        // A file that will not parse is a failure of that file, not of the run.
-        Err(msg) => {
-            eprintln!("{name}: {msg}");
-            return Ok(false);
-        }
-    };
+    result
+}
+
+/// Format one input. An `Err` is a failure of this input only, not of the
+/// run: the caller prints the message and continues with the next input.
+fn process(name: &str, sql: &str, path: Option<&Path>, cli: &Cli) -> Result<(), String> {
+    if sql.trim().is_empty() {
+        return Ok(());
+    }
+    let formatted = format_sql(sql, cli.style).map_err(|msg| format!("{name}: {msg}"))?;
     if cli.check {
         if formatted.trim() != sql.trim() {
-            eprintln!("Would reformat: {name}");
-            return Ok(false);
+            return Err(format!("Would reformat: {name}"));
         }
     } else if cli.inplace {
-        let path = path.ok_or_else(|| "cannot use --inplace with stdin".to_string())?;
-        let permissions = fs::metadata(path)
-            .map_err(|e| format!("{name}: {e}"))?
-            .permissions();
-        fs::write(path, &formatted).map_err(|e| format!("{name}: {e}"))?;
-        fs::set_permissions(path, permissions).map_err(|e| format!("{name}: {e}"))?;
+        let path = path.expect("run() rejects --inplace without files");
+        write_inplace(path, &formatted).map_err(|e| format!("{name}: {e}"))?;
     } else {
         println!("{formatted}");
     }
-    Ok(true)
+    Ok(())
 }
 
 fn run() -> Result<ExitCode, String> {
@@ -71,26 +90,32 @@ fn run() -> Result<ExitCode, String> {
         return Err("--inplace requires at least one file".to_string());
     }
 
+    // Print each failure as it happens, so stderr stays in step with stdout.
     let mut all_ok = true;
+    let mut report = |result: Result<(), String>| {
+        if let Err(msg) = result {
+            eprintln!("{msg}");
+            all_ok = false;
+        }
+    };
 
     if cli.files.is_empty() {
-        if io::stdin().is_terminal() && !cli.check {
+        if io::stdin().is_terminal() {
             return Err("no input files and stdin is a terminal".to_string());
         }
         let mut sql = String::new();
         io::stdin()
             .read_to_string(&mut sql)
             .map_err(|e| e.to_string())?;
-        if !process("<stdin>", &sql, None, &cli)? {
-            all_ok = false;
-        }
+        report(process("<stdin>", &sql, None, &cli));
     } else {
         for path in &cli.files {
-            let sql = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
             let name = path.display().to_string();
-            if !process(&name, &sql, Some(path), &cli)? {
-                all_ok = false;
-            }
+            report(
+                fs::read_to_string(path)
+                    .map_err(|e| format!("{name}: {e}"))
+                    .and_then(|sql| process(&name, &sql, Some(path), &cli)),
+            );
         }
     }
 
@@ -119,5 +144,38 @@ mod tests {
     fn syntax_error_is_not_double_prefixed() {
         let err = format_sql("1 SELECT random();", Style::default()).unwrap_err();
         assert!(err.starts_with("Syntax error at "), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_inplace_keeps_mode_and_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pgfmt-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.sql");
+        let link = dir.join("link.sql");
+        fs::write(&file, "old").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+
+        write_inplace(&link, "new").unwrap();
+
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            2,
+            "temp file left behind"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

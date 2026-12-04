@@ -89,7 +89,7 @@ fn run() -> Result<ExitCode, String> {
     };
 
     if cli.files.is_empty() {
-        if io::stdin().is_terminal() && !cli.check {
+        if io::stdin().is_terminal() {
             return Err("no input files and stdin is a terminal".to_string());
         }
         let mut sql = String::new();

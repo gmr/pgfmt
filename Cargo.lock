@@ -165,9 +165,9 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "libpgfmt"
-version = "1.5.4"
+version = "1.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c35ff1bd85a9f821407246775e15fcf35749b4f96f5e3031d8a58f7c5129dd58"
+checksum = "bee793d7f07216582fd41b36fa3b1981944197e4f0af299e9fadc91fb44f96f7"
 dependencies = [
  "tree-sitter",
  "tree-sitter-postgres",

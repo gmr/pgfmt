@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -41,10 +41,21 @@ fn write_inplace(path: &Path, contents: &str) -> io::Result<()> {
     let target = fs::canonicalize(path)?;
     let permissions = fs::metadata(&target)?.permissions();
     let mut tmp_name = target.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".pgfmt-tmp");
+    tmp_name.push(format!(".pgfmt-tmp.{}", std::process::id()));
     let tmp = target.with_file_name(tmp_name);
-    let result = fs::write(&tmp, contents)
-        .and_then(|()| fs::set_permissions(&tmp, permissions))
+
+    // create_new refuses an existing file or symlink at the temporary path.
+    // On unix the file starts as 0600, so it is never more open than the
+    // original while it holds the new contents.
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&tmp)?;
+
+    let result = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.set_permissions(permissions))
         .and_then(|()| fs::rename(&tmp, &target));
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
